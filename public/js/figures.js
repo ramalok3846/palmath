@@ -554,6 +554,17 @@
     top.forEach((t, i) => { const y = 24 + i * n * 22 + (n * 22) / 2 - 11; s.text(24, y + 4, t, { bold: 1 }); bottom.forEach((b, j) => { const yy = 24 + (i * n + j) * 22; s.line(38, y, 110, yy, { w: 1.3 }); s.text(124, yy + 4, b, { size: 12 }); }); });
     return s.toString();
   };
+  /** lattice paths: a columns × b rows, A bottom-left, B top-right, one sample path highlighted */
+  Fig.lattice = (a, b) => {
+    const k = Math.min(36, 220 / Math.max(a, b)), W = a * k + 60, H = b * k + 50, s = Svg(W, H, { label: '격자 길' });
+    const X = (i) => 30 + i * k, Y = (j) => H - 25 - j * k;
+    for (let i = 0; i <= a; i++) s.line(X(i), Y(0), X(i), Y(b), { c: C.grid, w: 1.4 });
+    for (let j = 0; j <= b; j++) s.line(X(0), Y(j), X(a), Y(j), { c: C.grid, w: 1.4 });
+    s.path(`M${X(0)},${Y(0)} L${X(a)},${Y(0)} L${X(a)},${Y(b)}`, { c: C.red, w: 3, dash: '6 4' });
+    s.dot(X(0), Y(0), { r: 5 }); s.dot(X(a), Y(b), { r: 5, fill: C.red });
+    s.text(X(0) - 12, Y(0) + 5, 'A', { bold: 1 }); s.text(X(a) + 12, Y(b) - 2, 'B', { bold: 1 });
+    return s.toString();
+  };
   Fig.venn3 = null;
   Fig.arrowDiagram = (xs, ys, pairs) => { // 함수 대응
     const s = Svg(260, 40 + Math.max(xs.length, ys.length) * 34, { label: '함수 대응도' });
