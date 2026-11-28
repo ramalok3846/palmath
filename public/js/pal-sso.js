@@ -1,0 +1,217 @@
+/* PAL 통합 로그인(SSO) 도우미 — 홈페이지·모든 서비스가 같은 방식으로 로그인/로그아웃을 부릅니다.
+ *
+ * 사용법 (서비스 페이지):
+ *   <script type="module" src="/js/firebase-init.js"></script>
+ *   <script src="/js/pal-sso.js"></script>
+ *
+ *   PalSSO.login()                       // 통합 로그인 화면(/login)으로 이동 → 끝나면 지금 페이지로 돌아옴
+ *   PalSSO.login({ popup: true })        // 팝업으로 로그인 (구글 로그인처럼). 팝업이 막히면 자동으로 이동 방식
+ *   PalSSO.login({ redirect: '/poland-quiz' })
+ *   PalSSO.logout()
+ *   PalSSO.onChange(function (user) {})  // user = { uid, email, displayName, photoURL } | null
+ *   PalSSO.user()                        // 지금 로그인한 사람 (없으면 null)
+ *   PalSSO.getIdToken()                  // 서버 API에 보낼 인증 토큰
+ *
+ * 같은 주소(www.ramalok.kr 아래 /poland-quiz, /pal-canva 등)는 브라우저가 로그인 정보를 그대로 공유하고,
+ * 다른 서브도메인은 /api/sso-exchange 가 주는 커스텀 토큰으로 로그인을 이어받습니다.
+ * 자동 로그아웃(기본 1시간 무활동)은 js/firebase-init.js 가 처리합니다.
+ */
+(function () {
+  'use strict';
+
+  var host = location.hostname;
+  // 로그인 허브는 항상 www.ramalok.kr 하나예요. (ramalok.kr → www 로 이동하는 설정이라 www 가 실제 대표 주소)
+  // 다른 주소(admin.·m.·기타 서브도메인)는 브라우저 저장소가 따로라서, 허브가 주는 커스텀 토큰으로 로그인을 이어받아요.
+  // 기본 제공 주소(vercel.app)는 palhomepage.vercel.app 을 허브로 써요.
+  var onBrand = /(^|\.)ramalok\.kr$/.test(host);
+  var onVercelFam = /^(admin|m)palhomepage\.vercel\.app$/.test(host);
+  var onLocal = /(^|\.)localhost$/.test(host); // 개발용: localhost 가 허브, m.localhost 등이 서브도메인
+  var sameSite = onBrand || onLocal; // 브라우저가 같은 사이트로 보는 주소들 (로그인 저장소를 숨은 창으로 열 수 있어요)
+  var HUB = onBrand ? (host === 'www.ramalok.kr' ? location.origin : 'https://www.ramalok.kr')
+    : onLocal ? (host === 'localhost' ? location.origin : location.protocol + '//localhost' + (location.port ? ':' + location.port : ''))
+    : (onVercelFam ? 'https://palhomepage.vercel.app' : location.origin);
+  var isHub = new URL(HUB).origin === location.origin;
+
+  // 로그인 후 돌아가거나 결과를 보내도 되는 주소: 같은 사이트이거나 *.ramalok.kr (https)
+  function safeTarget(url) {
+    try {
+      var u = new URL(url, location.origin);
+      var okHost = u.origin === location.origin || (onLocal && /(^|\.)localhost$/.test(u.hostname)) || u.hostname === 'ramalok.kr' || /\.ramalok\.kr$/.test(u.hostname) || /^((admin|m)?palhomepage)\.vercel\.app$/.test(u.hostname);
+      var okProto = u.protocol === 'https:' || (u.protocol === 'http:' && /^(localhost|127\.0\.0\.1)$/.test(u.hostname)) || u.origin === location.origin;
+      return okHost && okProto ? u : null;
+    } catch (e) { return null; }
+  }
+
+  function pub(u) { return u ? { uid: u.uid, email: u.email || '', displayName: u.displayName || '', photoURL: u.photoURL || '' } : null; }
+
+  function ready() {
+    return new Promise(function (res) {
+      if (window.palAuth) return res(window.palAuth);
+      window.addEventListener('pal-firebase-ready', function () { res(window.palAuth); }, { once: true });
+    });
+  }
+
+  function loginUrl(o) {
+    var q = new URLSearchParams();
+    q.set('redirect', (o.redirect && safeTarget(o.redirect)) ? new URL(o.redirect, location.origin).href : location.href);
+    if (o.popup) { q.set('mode', 'popup'); q.set('origin', location.origin); }
+    if (!isHub) q.set('handoff', '1');
+    if (o.prompt === 'login') q.set('prompt', 'login');
+    return HUB + '/login?' + q.toString();
+  }
+
+  var api = {
+    hub: HUB,
+    safeTarget: safeTarget,
+    user: function () { return window.palAuth ? pub(window.palAuth.currentUser()) : null; },
+    ready: ready,
+    onChange: function (cb) { return ready().then(function (P) { return P.onAuthStateChanged(function (u) { cb(pub(u)); }); }); },
+    getIdToken: function (force) { return ready().then(function (P) { return P.getIdToken(!!force); }); },
+    logout: function () { return ready().then(function (P) { setFlag('0'); hadUser = false; ss(NOPULL, '1'); try { localStorage.removeItem('pal_last_active'); if (onBrand) document.cookie = 'pal_active=; Domain=.ramalok.kr; Path=/; Max-Age=0'; } catch (e) {} return P.signOut(); }); },
+    login: function (o) {
+      o = o || {};
+      var url = loginUrl(o);
+      if (!o.popup) { location.href = url; return Promise.resolve(null); }
+      return new Promise(function (resolve, reject) {
+        var w = window.open(url, 'pal-sso', 'width=480,height=720,menubar=no,toolbar=no');
+        if (!w) { location.href = loginUrl({ redirect: o.redirect }); return resolve(null); }
+        var hubOrigin = new URL(HUB).origin, done = false;
+        function finish(fn, v) { if (done) return; done = true; window.removeEventListener('message', onMsg); clearInterval(iv); fn(v); }
+        function onMsg(e) {
+          if (e.origin !== hubOrigin || !e.data || e.data.type !== 'pal-sso') return;
+          if (!e.data.ok) return finish(reject, new Error(e.data.error || 'login_failed'));
+          ready().then(function (P) {
+            var cur = P.currentUser();
+            if (cur && cur.uid === (e.data.user && e.data.user.uid)) return;
+            if (e.data.customToken) return P.signInWithCustomToken(e.data.customToken);
+          }).then(function () { finish(resolve, { user: e.data.user, idToken: e.data.idToken }); }, function (er) { finish(reject, er); });
+        }
+        window.addEventListener('message', onMsg);
+        var iv = setInterval(function () { if (w.closed) finish(resolve, null); }, 600);
+      });
+    }
+  };
+
+  // 통합 로그인 화면에서 돌아올 때 주소 뒤에 붙어 온 로그인 정보(#pal_sso=...)를 받아 로그인
+  (function consume() {
+    var m = /[#&]pal_sso=([^&]+)/.exec(location.hash || '');
+    if (!m) return;
+    var tok = decodeURIComponent(m[1]);
+    try { history.replaceState(null, '', location.pathname + location.search); } catch (e) {}
+    if (tok === 'none') return; // 자동 확인 결과: 허브에도 로그인이 없어요
+    ready().then(function (P) { return P.signInWithCustomToken(tok); })
+      .then(function () { window.dispatchEvent(new Event('pal-sso-signed-in')); }, function (e) { console.warn('SSO 로그인 이어받기 실패', e && e.code); });
+  })();
+
+
+  // ---------- 서브도메인 로그인 연결 (www ↔ m ↔ admin) ----------
+  // 쿠키 pal_sso (Domain=.ramalok.kr, 값은 1/0 뿐 — 로그인 정보가 아니라 "로그인 여부 표시"예요)  1 = 로그인됨 · 0 = 어딘가에서 로그아웃함
+  // 연결 방법: 허브(www)의 숨은 창(/sso-bridge)과 주고받아요. 같은 사이트(ramalok.kr)라 브라우저가 허브의 로그인 저장소를 그대로 열어 줘요.
+  //   · 허브에 로그인이 있고 여기엔 없다 → 로그인을 이어받아요 (화면 이동 없이)
+  //   · 여기엔 있고 허브엔 없다 (예: 관리자 화면에서 직접 로그인) → 허브에도 알려요
+  //   · 어딘가에서 로그아웃했다(표시 0) → 여기서도 로그아웃해요
+  //   · 숨은 창이 막히는 환경이면 예전 방식(허브로 잠깐 이동해 확인)으로 대신해요
+  var FLAG = 'pal_sso', TRY = 'pal_sso_try', NOPULL = 'pal_sso_nopull';
+  function getFlag() { var m = new RegExp('(?:^|;\\s*)' + FLAG + '=([^;]*)').exec(document.cookie || ''); return m ? m[1] : ''; }
+  function setFlag(v) {
+    if (!sameSite) return;
+    try { document.cookie = FLAG + '=' + v + '; ' + (onBrand ? 'Domain=.ramalok.kr; ' : '') + 'Path=/; Max-Age=31536000; SameSite=Lax' + (location.protocol === 'https:' ? '; Secure' : ''); } catch (e) {}
+  }
+  var skipPath = /^\/(login|signup|reset-password|verify-email|sso-bridge)(\/|$)/.test(location.pathname);
+  var inert = isHub || skipPath || window.top !== window || !!window.opener;
+  function ss(k, v) { try { if (v === undefined) return sessionStorage.getItem(k); if (v === null) sessionStorage.removeItem(k); else sessionStorage.setItem(k, v); } catch (e) {} return null; }
+  function triedRecently() { var t = Number(ss(TRY)) || 0; return Date.now() - t < 5 * 60 * 1000; }
+  // 예전 방식: 허브 로그인 화면으로 잠깐 이동해서 확인하고 돌아와요
+  function silentCheck() {
+    if (inert || ss(NOPULL) === '1' || triedRecently()) return;
+    ss(TRY, String(Date.now()));
+    location.replace(HUB + '/login?silent=1&handoff=1&redirect=' + encodeURIComponent(location.href.replace(/#.*$/, '')));
+  }
+
+  // ---- 숨은 창 통신 ----
+  var hubOrigin = new URL(HUB).origin, frame = null, frameReady = null, waiting = {}, seq = 0;
+  function openBridge() {
+    if (frameReady) return frameReady;
+    var f = document.createElement('iframe');
+    f.src = HUB + '/sso-bridge'; f.title = 'PAL 로그인 연결'; f.tabIndex = -1; f.setAttribute('aria-hidden', 'true');
+    f.style.cssText = 'position:absolute;width:0;height:0;border:0;visibility:hidden';
+    frameReady = new Promise(function (res, rej) {
+      f.addEventListener('load', function () { res(f); });
+      f.addEventListener('error', function () { rej(new Error('bridge_error')); });
+      setTimeout(function () { rej(new Error('bridge_timeout')); }, 8000);
+    });
+    frameReady.catch(function () { frameReady = null; if (f.parentNode) f.parentNode.removeChild(f); frame = null; });
+    frame = f;
+    window.addEventListener('message', function (e) {
+      var d = e.data;
+      if (e.origin !== hubOrigin || !d || d.ns !== 'pal-bridge' || !waiting[d.id]) return;
+      var w = waiting[d.id]; delete waiting[d.id]; clearTimeout(w.t); w.res(d);
+    });
+    (document.body || document.documentElement).appendChild(f);
+    return frameReady;
+  }
+  function ask(msg) {
+    return openBridge().then(function (f) {
+      return new Promise(function (res, rej) {
+        var id = ++seq; msg.ns = 'pal-bridge'; msg.id = id;
+        waiting[id] = { res: res, t: setTimeout(function () { delete waiting[id]; rej(new Error('bridge_no_reply')); }, 10000) };
+        f.contentWindow.postMessage(msg, hubOrigin);
+      });
+    });
+  }
+  function exchangeLocal(P) {
+    return P.getIdToken(false).then(function (t) {
+      return fetch('/api/sso-exchange', { method: 'POST', headers: { Authorization: 'Bearer ' + t, 'Content-Type': 'application/json' }, body: '{}', cache: 'no-store' });
+    }).then(function (r) { return r.ok ? r.json() : null; }).then(function (j) { return j && j.customToken ? j.customToken : null; });
+  }
+
+  var hadUser = false, syncing = null;
+  function sync() {
+    if (inert || !sameSite) return Promise.resolve();
+    if (syncing) return syncing;
+    syncing = ready().then(function (P) {
+      var local = P.currentUser();
+      return ask({ t: 'state' }).then(function (s) {
+        if (local && s.out) { hadUser = false; return P.signOut(); } // 다른 곳에서 로그아웃함
+        if (!local && s.uid) {
+          if (ss(NOPULL) === '1') return null; // 이 탭에서 직접 로그아웃했으면 자동으로 다시 로그인하지 않아요
+          return ask({ t: 'get' }).then(function (g) {
+            if (!g.customToken) return null;
+            return P.signInWithCustomToken(g.customToken).then(function () { window.dispatchEvent(new Event('pal-sso-signed-in')); });
+          });
+        }
+        if (local && !s.uid) return exchangeLocal(P).then(function (tok) { return tok ? ask({ t: 'put', customToken: tok }) : null; }); // 허브에도 알림
+        return null;
+      });
+    }).catch(function () {
+      // 숨은 창이 막혔거나 응답이 없음 → 예전 방식
+      if (!window.palAuth || !window.palAuth.currentUser()) { if (getFlag() === '1') silentCheck(); }
+    }).then(function () { syncing = null; });
+    return syncing;
+  }
+
+  ready().then(function (P) {
+    var first = true;
+    P.onAuthStateChanged(function (u) {
+      if (u) { hadUser = true; setFlag('1'); ss(NOPULL, null); ss(TRY, null); }
+      else if (hadUser) {
+        ss(NOPULL, '1'); // 직접·자동 로그아웃한 탭은 허브에서 다시 끌어오지 않아요
+        if (!window.PAL_ADMIN) setFlag('0'); // 다른 주소도 따라 로그아웃 (관리자 화면의 자동 로그아웃은 회원 로그인을 풀지 않음)
+      }
+      var hash = /[#&]pal_sso=/.test(location.hash || '');
+      if (onVercelFam) { if (first && !u && !hash) silentCheck(); } // 기본 제공 주소(vercel.app)는 쿠키·숨은 창을 못 쓰니 허브로 잠깐 이동해 확인
+      else if (!hash || u) sync();
+      first = false;
+    });
+    function pull() {
+      var u = P.currentUser();
+      if (hadUser && u && sameSite && getFlag() === '0') { hadUser = false; P.signOut().catch(function () {}); }
+    }
+    function tick() { pull(); sync(); }
+    document.addEventListener('visibilitychange', function () { if (document.visibilityState === 'visible') tick(); });
+    window.addEventListener('focus', tick);
+    setInterval(tick, 20000);
+  });
+
+  window.PalSSO = api;
+})();
