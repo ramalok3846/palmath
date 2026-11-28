@@ -123,12 +123,18 @@
     // split on $...$ segments: math parts keep {,} and get \square; text parts turn {,} into plain commas
     return s.split(/(\$[^$]*\$)/).map((p) => (p[0] === '$' && p.length > 1 ? p.replace(/□/g, '\\square ') : p.replace(/\{,\}/g, ','))).join('');
   };
+  const UNITS_IN_MATH = { '°': '^\\circ', '°C': '^\\circ\\text{C}', '%': '\\%' };
+  function withUnit(body, unit) {
+    if (!unit) return `$${body}$`;
+    if (UNITS_IN_MATH[unit]) return `$${body}${UNITS_IN_MATH[unit]}$`;
+    return `$${body}$ ${unit}`;
+  }
   function ansText(a) {
     switch (a.k) {
-      case 'int': return `$${Math.abs(a.v) >= 10000 ? (a.v < 0 ? '-' : '') + tc(Math.abs(a.v)) : a.v}$${a.unit ? ' ' + a.unit : ''}`;
-      case 'dec': return `$${dec(a.v)}$${a.unit ? ' ' + a.unit : ''}`;
-      case 'frac': return `$${T.f(F(a.n, a.d))}$${a.unit ? ' ' + a.unit : ''}`;
-      case 'mixed': return `$${T.mixed(F(a.n, a.d))}$${a.unit ? ' ' + a.unit : ''}`;
+      case 'int': return withUnit(Math.abs(a.v) >= 10000 ? (a.v < 0 ? '-' : '') + tc(Math.abs(a.v)) : a.v, a.unit);
+      case 'dec': return withUnit(dec(a.v), a.unit);
+      case 'frac': return withUnit(T.f(F(a.n, a.d)), a.unit);
+      case 'mixed': return withUnit(T.mixed(F(a.n, a.d)), a.unit);
       case 'list': return `$${a.v.join(', ')}$`;
       default: return a.v;
     }
@@ -157,7 +163,7 @@
       const mag = Math.max(1, Math.pow(10, Math.floor(Math.log10(Math.abs(v) || 1))));
       let cands = [v + base, v - base, v + 2 * base, v - 2 * base, v * 2, v / 2, v + 10 * base, v - 10 * base, v + mag, v - mag, v * 10, v / 10, v + 3 * base, v - 3 * base, v * 3, v + 5 * base, Math.round(v * 1.5), Math.round(v * 0.75), v + 2 * mag, v - 2 * mag];
       if (v < 0) cands.push(-v);
-      cands = cands.filter((c) => (v >= 0 ? c >= 0 : true) && !(a.positive && c <= 0));
+      cands = cands.filter((c) => (v >= 0 ? c >= 0 : true) && !(a.positive && c <= 0) && !(a.unit === '°' && c > 360) && !(a.unit === '%' && c > 100));
       rng.shuffle(cands).forEach((c) => {
         if (a.k === 'int' && (!Number.isInteger(c))) return;
         if (c === v) return;
@@ -217,12 +223,12 @@
       const extras = spec.extras || [];
       extras.forEach((w) => { if (!seen.has(w)) { seen.add(w); wrong.push(w); } });
     }
-    if (wrong.length < 3) throw new Error('not enough distractors for: ' + spec.stem);
+    if (wrong.length < 3) { const er = new Error('not enough distractors for: ' + spec.stem); er.skip = true; throw er; }
     wrong = rng.sample(wrong, Math.min(n - 1, wrong.length)); // 4 choices are acceptable when a 5th would be artificial
     let choices = rng.shuffle([correctText].concat(wrong));
     if (numeric && ans.k !== 'list') {
       // plain numbers are listed in ascending order, like real exam papers
-      const nums = choices.map((t) => { const m = String(t).match(/^\$(-?[\d{},]+(?:\.\d+)?)\$/); return m ? parseFloat(m[1].replace(/[{},]/g, '')) : null; });
+      const nums = choices.map((t) => { const m = String(t).match(/^\$(-?[\d{},]+(?:\.\d+)?)(?:\^\\circ(?:\\text\{C\})?|\\%)?\$/); return m ? parseFloat(m[1].replace(/[{},]/g, '')) : null; });
       if (nums.every((x) => x !== null)) choices = choices.map((t, i) => [t, nums[i]]).sort((x, y) => x[1] - y[1]).map((x) => x[0]);
     }
     q.choices = choices.map(fixTex);

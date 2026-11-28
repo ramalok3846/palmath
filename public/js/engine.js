@@ -41,7 +41,7 @@
       let r = rng.next() * total, pick = pool[0];
       for (const x of pool) { r -= x.w || 1; if (r <= 0) { pick = x; break; } }
       let q;
-      try { q = pick.fn(ctx); } catch (e) { if (opts.strict) throw e; continue; }
+      try { q = pick.fn(ctx); } catch (e) { if (opts.strict && !e.skip) throw e; continue; }
       if (!q) continue;
       const key = q.stem + '|' + (q.figure ? q.figure.length : 0);
       if (seen.has(key)) continue;
